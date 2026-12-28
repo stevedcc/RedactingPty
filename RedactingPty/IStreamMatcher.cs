@@ -4,7 +4,7 @@ namespace RedactingPty;
 /// Finds matches in a <see cref="StreamRedactor"/>'s window, for find-strings the caller cannot or
 /// will not hand over as plaintext (for example values known only by a keyed fingerprint).
 /// The redactor calls <see cref="FindMatches"/> with its held tail plus each new chunk, and with the
-/// tail alone on <see cref="StreamRedactor.Flush"/> and <see cref="StreamRedactor.Release"/>.
+/// tail alone on <see cref="StreamRedactor.Flush()"/> and <see cref="StreamRedactor.Release()"/>.
 /// <para>
 /// Implementations must be stateless per call and thread-safe: one matcher may serve several
 /// redactors at once (the pipe runner drains stdout and stderr on two threads with one matcher).

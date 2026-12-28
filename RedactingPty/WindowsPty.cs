@@ -324,32 +324,32 @@ internal sealed partial class WindowsPty : IPtyRunner
             // and then close the ConPTY. The ConPTY holds the pipe write-end open even after
             // the child exits, so ReadFile would block forever if ClosePseudoConsole were
             // called only from the finally block (which can't run until the read loop ends).
-            var readBuf  = new byte[4096];
-            var encoding = Console.OutputEncoding;
-            var decoder  = encoding.GetDecoder();
-            var charBuf  = new char[encoding.GetMaxCharCount(readBuf.Length)];
-            var stdout   = Console.OpenStandardOutput();
-            var redactor = new RedactionRelay(StreamRedactor.ForRunner(replacements));
+            var stdout = Console.OpenStandardOutput();
+            var pump   = new RedactingPump(Console.OutputEncoding, replacements);
             var totalRead = new long[1]; // Interlocked counter shared with the drain loop below
             var readTask = Task.Run(() =>
             {
-                while (ReadFile(hPipeOutRd, readBuf, (uint)readBuf.Length, out uint nRead, 0) && nRead > 0)
+                try
                 {
-                    Interlocked.Add(ref totalRead[0], nRead);
-                    var charCount = decoder.GetChars(readBuf, 0, (int)nRead, charBuf, 0);
-                    var redacted  = redactor.ProcessChunk(new string(charBuf, 0, charCount));
-                    var outBytes  = encoding.GetBytes(redacted);
-                    stdout.Write(outBytes, 0, outBytes.Length);
-                    // Flush after every chunk so output appears immediately in the terminal.
-                    // PTY is used for interactive commands (kubectl, helm, ssh) where real-time
-                    // streaming matters more than raw throughput.
-                    stdout.Flush();
+                    while (ReadFile(hPipeOutRd, pump.ReadBuffer, (uint)pump.ReadBuffer.Length, out uint nRead, 0) && nRead > 0)
+                    {
+                        Interlocked.Add(ref totalRead[0], nRead);
+                        stdout.Write(pump.Process((int)nRead));
+                        // Flush after every chunk so output appears immediately in the terminal.
+                        // PTY is used for interactive commands (kubectl, helm, ssh) where real-time
+                        // streaming matters more than raw throughput.
+                        stdout.Flush();
+                    }
+                    var tail = pump.Release();
+                    if (!tail.IsEmpty)
+                    {
+                        stdout.Write(tail);
+                        stdout.Flush();
+                    }
                 }
-                var tail = redactor.Flush();
-                if (tail.Length > 0)
+                finally
                 {
-                    stdout.Write(encoding.GetBytes(tail));
-                    stdout.Flush();
+                    pump.Discard();
                 }
             });
 
@@ -385,7 +385,7 @@ internal sealed partial class WindowsPty : IPtyRunner
 
             readTask.Wait(); // drain any buffered output before returning
             // A redaction failure: the output was drained, nothing after the failure point written.
-            redactor.ThrowIfFailed();
+            pump.ThrowIfFailed();
             return (int)exitCode;
         }
         finally

@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace RedactingPty;
 
 /// <summary>
@@ -12,12 +14,21 @@ namespace RedactingPty;
 ///       emit(r.ProcessChunk(chunk));
 ///   emit(r.Flush());
 /// </code>
+/// The methods that take an <see cref="IBufferWriter{T}"/> give the same output without allocating (once
+/// the buffers have grown to the stream's needs). The redactor keeps unredacted text in its own buffers
+/// only, and zeroes each part as soon as it has left them.
 /// </summary>
 public sealed partial class StreamRedactor
 {
-    private readonly IReadOnlyList<StreamReplacement> _replacements;
+    private readonly StreamReplacement[] _replacements;
     private readonly int _overlap;
-    private string _tail = "";
+    // The held tail between calls; during one, the window: the tail and the chunk after it.
+    private readonly ZeroedBuffer<char> _window = new();
+    // The successive replacements' texts (the path without matchers), used only while something is replaced.
+    private readonly ZeroedBuffer<char> _replaced = new();
+    private readonly ZeroedBuffer<char> _replacedNext = new();
+    // The string methods' result.
+    private readonly ZeroedBuffer<char> _text = new();
 
     /// <summary>Builds a redactor for the given <paramref name="replacements"/> (applied longest-<c>Find</c>-first).</summary>
     public StreamRedactor(IReadOnlyList<StreamReplacement> replacements)
@@ -37,7 +48,7 @@ public sealed partial class StreamRedactor
         _replacements = [.. replacements.OrderByDescending(r => r.Find.Length)];
         // Retain (longestFind - 1) chars between chunks: the minimum overlap that guarantees
         // any single find-string, split at any position, is still seen in full.
-        _overlap = _replacements.Count > 0 ? Math.Max(0, _replacements[0].Find.Length - 1) : 0;
+        _overlap = _replacements.Length > 0 ? Math.Max(0, _replacements[0].Find.Length - 1) : 0;
     }
 
     /// <summary>
@@ -47,10 +58,75 @@ public sealed partial class StreamRedactor
     public string ProcessChunk(string chunk)
     {
         ArgumentNullException.ThrowIfNull(chunk);
-        if (_matchers is not null)
-            return ProcessWithMatchers(chunk);
+        ProcessChunk(chunk, _text);
+        return TakeText();
+    }
 
-        var window  = _tail + chunk;
+    /// <summary>
+    /// As <see cref="ProcessChunk(string)"/>, writing the redacted prefix to <paramref name="output"/>.
+    /// Nothing is written when a matcher throws: the chunk is dropped and the tail stays as it was.
+    /// </summary>
+    public void ProcessChunk(ReadOnlySpan<char> chunk, IBufferWriter<char> output)
+    {
+        ArgumentNullException.ThrowIfNull(output);
+        var held = _window.Length;
+        var done = false;
+        _window.Append(chunk);
+        try
+        {
+            var safe = _matchers is null ? SafeLength(_window.Written) : SafeLengthWithMatchers(_window.Written);
+            Emit(safe, output);
+            _window.RemoveStart(safe);
+            done = true;
+        }
+        finally
+        {
+            if (!done)
+                _window.Truncate(held);
+        }
+    }
+
+    /// <summary>
+    /// Flushes the retained tail after the last chunk. Must be called once at EOF.
+    /// </summary>
+    public string Flush() => Release();
+
+    /// <summary>As <see cref="Flush()"/>, writing to <paramref name="output"/>.</summary>
+    public void Flush(IBufferWriter<char> output) => Release(output);
+
+    /// <summary>Makes room for a chunk of <paramref name="chunk"/> characters, so the first ones don't grow the window.</summary>
+    internal void Reserve(int chunk) => _window.Reserve(checked(chunk + _overlap));
+
+    /// <summary>Drops and zeroes everything held; nothing of it is emitted.</summary>
+    internal void Discard()
+    {
+        _window.Clear();
+        _replaced.Clear();
+        _replacedNext.Clear();
+        _text.Clear();
+    }
+
+    /// <summary>The buffers, for the tests that check nothing is left in them.</summary>
+    internal IEnumerable<ZeroedBuffer<char>> Buffers => [_window, _replaced, _replacedNext, _text];
+
+    private string TakeText()
+    {
+        var text = new string(_text.Written);
+        _text.Clear();
+        return text;
+    }
+
+    /// <summary>Writes the window's first <paramref name="length"/> characters, redacted.</summary>
+    private void Emit(int length, IBufferWriter<char> output)
+    {
+        if (_matchers is null)
+            WriteReplaced(_window.Written[..length], output);
+        else
+            WriteMasked(_window.Written, length, output);
+    }
+
+    private int SafeLength(ReadOnlySpan<char> window)
+    {
         var safeLen = Math.Max(0, window.Length - _overlap);
 
         // A find-string may start before safeLen and end after it (a "straddling" match):
@@ -67,17 +143,14 @@ public sealed partial class StreamRedactor
             adjusted = false;
             foreach (var r in _replacements)
             {
-                if (string.IsNullOrEmpty(r.Find)) continue;
-                var idx = 0;
-                while ((idx = window.IndexOf(r.Find, idx, StringComparison.Ordinal)) >= 0)
+                if (r.Find.Length == 0) continue;
+                for (var idx = IndexOf(window, r.Find, 0); idx >= 0; idx = IndexOf(window, r.Find, idx + 1))
                 {
-                    var matchEnd = idx + r.Find.Length;
-                    if (idx < safeLen && matchEnd > safeLen)
+                    if (idx < safeLen && idx + r.Find.Length > safeLen)
                     {
                         safeLen  = idx;
                         adjusted = true;
                     }
-                    idx++;
                 }
             }
         } while (adjusted);
@@ -86,30 +159,50 @@ public sealed partial class StreamRedactor
         if (safeLen > 0 && safeLen < window.Length &&
             char.IsHighSurrogate(window[safeLen - 1]) && char.IsLowSurrogate(window[safeLen]))
             safeLen--;
+        return safeLen;
+    }
 
-        _tail = window[safeLen..];
-        return ApplyReplacements(window[..safeLen]);
+    /// <summary>The first ordinal occurrence of <paramref name="find"/> at or after <paramref name="from"/>, or -1.</summary>
+    private static int IndexOf(ReadOnlySpan<char> text, string find, int from)
+    {
+        if (from >= text.Length)
+            return -1;
+        var at = text[from..].IndexOf(find);
+        return at < 0 ? -1 : from + at;
     }
 
     /// <summary>
-    /// Flushes the retained tail after the last chunk. Must be called once at EOF.
+    /// <paramref name="text"/> with each Find replaced in turn, a later one over the earlier ones' result
+    /// (as successive <see cref="string.Replace(string, string)"/> calls); copied straight when none occurs.
     /// </summary>
-    public string Flush()
+    private void WriteReplaced(ReadOnlySpan<char> text, IBufferWriter<char> output)
     {
-        if (_matchers is not null)
-            return ResolveTail();
-        var result = _tail.Length > 0 ? ApplyReplacements(_tail) : "";
-        _tail = "";
-        return result;
-    }
-
-    private string ApplyReplacements(string text)
-    {
-        foreach (var r in _replacements)
+        var (current, next) = (_replaced, _replacedNext);
+        try
         {
-            if (!string.IsNullOrEmpty(r.Find))
-                text = text.Replace(r.Find, r.Replace);
+            foreach (var r in _replacements)
+            {
+                if (r.Find.Length == 0) continue;
+                var at = text.IndexOf(r.Find);
+                if (at < 0) continue;
+                next.Clear();
+                do
+                {
+                    next.Append(text[..at]);
+                    next.Append(r.Replace);
+                    text = text[(at + r.Find.Length)..];
+                    at = text.IndexOf(r.Find);
+                } while (at >= 0);
+                next.Append(text);
+                (current, next) = (next, current);
+                text = current.Written;
+            }
+            output.Write(text);
         }
-        return text;
+        finally
+        {
+            _replaced.Clear();
+            _replacedNext.Clear();
+        }
     }
 }

@@ -1,4 +1,4 @@
-using System.Text;
+using System.Buffers;
 
 namespace RedactingPty;
 
@@ -62,26 +62,43 @@ public sealed partial class StreamRedactor
             : new StreamRedactor(replacements);
 
     /// <summary>True while a non-empty tail is held back, waiting for the next chunk.</summary>
-    public bool HasHeld => _tail.Length > 0;
+    public bool HasHeld => _window.Length > 0;
 
     /// <summary>
-    /// Resolves the held tail as <see cref="Flush"/> does (complete matches masked) and returns it;
+    /// Resolves the held tail as <see cref="Flush()"/> does (complete matches masked) and returns it;
     /// the redactor stays usable and the next chunk starts with an empty tail. Text that lies in no
     /// complete occurrence, a partial one included, is released as it is. Returns <c>""</c> when
     /// nothing is held.
     /// </summary>
     public string Release()
     {
-        if (_matchers is not null)
-            return ResolveTail();
-        var result = _tail.Length > 0 ? ApplyReplacements(_tail) : "";
-        _tail = "";
-        return result;
+        Release(_text);
+        return TakeText();
     }
 
-    private string ProcessWithMatchers(string chunk)
+    /// <summary>As <see cref="Release()"/>, writing to <paramref name="output"/>.</summary>
+    public void Release(IBufferWriter<char> output)
     {
-        var window = _tail + chunk;
+        ArgumentNullException.ThrowIfNull(output);
+        if (_window.Length == 0)
+            return;
+        try
+        {
+            if (_matchers is not null)
+                CollectOccurrences(_window.Written);
+            Emit(_window.Length, output);
+        }
+        finally
+        {
+            _window.Clear();
+        }
+    }
+
+    /// <summary>
+    /// How much of <paramref name="window"/> can be emitted; its occurrences are in <c>_occurrences</c> then.
+    /// </summary>
+    private int SafeLengthWithMatchers(ReadOnlySpan<char> window)
+    {
         CollectOccurrences(window);
 
         var hold = PlaintextPendingFrom(window);
@@ -117,33 +134,21 @@ public sealed partial class StreamRedactor
             }
         } while (adjusted);
 
-        _tail = window[hold..];
-        return Mask(window, hold);
+        return hold;
     }
 
-    private string ResolveTail()
-    {
-        var window = _tail;
-        _tail = "";
-        if (window.Length == 0)
-            return "";
-        CollectOccurrences(window);
-        return Mask(window, window.Length);
-    }
-
-    private void CollectOccurrences(string window)
+    private void CollectOccurrences(ReadOnlySpan<char> window)
     {
         _occurrences.Clear();
-        for (var r = 0; r < _replacements.Count; r++)
+        for (var r = 0; r < _replacements.Length; r++)
         {
             var find = _replacements[r].Find;
             if (find.Length == 0) continue;
-            for (var idx = window.IndexOf(find, StringComparison.Ordinal); idx >= 0;
-                 idx = idx + 1 < window.Length ? window.IndexOf(find, idx + 1, StringComparison.Ordinal) : -1)
+            for (var idx = IndexOf(window, find, 0); idx >= 0; idx = IndexOf(window, find, idx + 1))
                 _occurrences.Add(new Occurrence(idx, find.Length, _replacements[r].Replace, r));
         }
 
-        var order = _replacements.Count;
+        var order = _replacements.Length;
         for (var m = 0; m < _matchers!.Length; m++)
         {
             _found.Clear();
@@ -168,10 +173,10 @@ public sealed partial class StreamRedactor
     /// The smallest index whose suffix of <paramref name="window"/> is a proper prefix of some Find:
     /// exact, so the plaintext part holds back only text that could still become an occurrence.
     /// </summary>
-    private int PlaintextPendingFrom(string window)
+    private int PlaintextPendingFrom(ReadOnlySpan<char> window)
     {
         var pending = window.Length;
-        for (var r = 0; r < _replacements.Count; r++)
+        for (var r = 0; r < _replacements.Length; r++)
         {
             var find = _replacements[r].Find;
             if (find.Length < 2) continue;
@@ -202,17 +207,18 @@ public sealed partial class StreamRedactor
     }
 
     /// <summary>
-    /// <paramref name="window"/>[..<paramref name="length"/>] with every maximal run of overlapping
+    /// Writes <paramref name="window"/>[..<paramref name="length"/>] with every maximal run of overlapping
     /// complete occurrences replaced, in one pass, by the label the rule picks.
     /// </summary>
-    private string Mask(string window, int length)
+    private void WriteMasked(ReadOnlySpan<char> window, int length, IBufferWriter<char> output)
     {
-        _occurrences.RemoveAll(o => o.End > length);
-        if (_occurrences.Count == 0)
-            return window[..length];
-
-        _occurrences.Sort(static (x, y) => x.Start.CompareTo(y.Start));
-        var result = new StringBuilder(length);
+        var kept = 0;
+        for (var k = 0; k < _occurrences.Count; k++)
+            if (_occurrences[k].End <= length)
+                _occurrences[kept++] = _occurrences[k];
+        _occurrences.RemoveRange(kept, _occurrences.Count - kept);
+        if (_occurrences.Count > 1)
+            _occurrences.Sort(static (x, y) => x.Start.CompareTo(y.Start));
         var emitted = 0;
         var i = 0;
         while (i < _occurrences.Count)
@@ -227,11 +233,11 @@ public sealed partial class StreamRedactor
                 if (Ranks(o, best))
                     best = o;
             }
-            result.Append(window, emitted, runStart - emitted).Append(best.Replacement);
+            output.Write(window[emitted..runStart]);
+            output.Write(best.Replacement);
             emitted = runEnd;
         }
-        result.Append(window, emitted, length - emitted);
-        return result.ToString();
+        output.Write(window[emitted..length]);
     }
 
     /// <summary>Whether <paramref name="x"/> labels a run before <paramref name="y"/>: longest, leftmost, then order.</summary>
