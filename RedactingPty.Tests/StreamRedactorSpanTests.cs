@@ -76,8 +76,8 @@ public class StreamRedactorSpanTests
                     (expected, actual) = (old.ProcessChunk(chunk), strings.ProcessChunk(chunk));
                     spans.ProcessChunk(chunk, output);
                 }
-                Assert.True(expected == actual, $"seed {seed}, step {step}: the string methods differ");
-                Assert.True(output.Written.SequenceEqual(expected), $"seed {seed}, step {step}: the span methods differ");
+                Assert.Equal($"seed {seed}, step {step}: {expected}", $"seed {seed}, step {step}: {actual}");
+                Assert.Equal($"seed {seed}, step {step}: {expected}", $"seed {seed}, step {step}: {output.Written}");
                 Assert.True(old.HasHeld == spans.HasHeld && old.HasHeld == strings.HasHeld, $"seed {seed}, step {step}: held");
             }
             output.Clear();
@@ -199,12 +199,15 @@ public class StreamRedactorSpanTests
     {
         var matcher = new WordMatcher("swordfish");
         var redactor = new StreamRedactor([], [matcher]);
+        var strings = new StringStreamRedactor([], [matcher]);
         var output = new ZeroedBuffer<char>();
         redactor.ProcessChunk("x sword", output);
+        Assert.Equal(strings.ProcessChunk("x sword"), new string(output.Written));
         output.Clear();
 
         matcher.Throws = true;
         Assert.Throws<InvalidOperationException>(() => redactor.ProcessChunk("SECRET", output));
+        Assert.Throws<InvalidOperationException>(() => strings.ProcessChunk("SECRET"));
         Assert.Equal(0, output.Length);
         var window = redactor.Buffers.First();
         Assert.Equal("sword", new string(window.Written));
@@ -213,6 +216,7 @@ public class StreamRedactorSpanTests
         matcher.Throws = false;
         redactor.ProcessChunk("fish", output);
         Assert.Equal("<m>", new string(output.Written));
+        Assert.Equal("<m>", strings.ProcessChunk("fish"));
 
         redactor.ProcessChunk("sword", output);
         matcher.Throws = true;
@@ -232,6 +236,7 @@ public class StreamRedactorSpanTests
         Assert.True(pump.HasHeld);
         matcher.Throws = true;
         Assert.Equal(RedactionRelay.FailureMarker + Environment.NewLine, Process("SECRET"));
+        Assert.All(pump.Buffers, b => Assert.Equal(-1, b.Everything.IndexOfAnyExcept('\0'))); // the held tail too, at once
         matcher.Throws = false;
         Assert.Equal("", Process("more"));
         Assert.True(pump.Release().IsEmpty);
@@ -239,6 +244,54 @@ public class StreamRedactorSpanTests
         Assert.Throws<InvalidOperationException>(pump.ThrowIfFailed);
         Assert.Equal(-1, pump.ReadBuffer.AsSpan().IndexOfAnyExcept((byte)0));
         Assert.Equal(-1, pump.Chars.IndexOfAnyExcept('\0'));
+    }
+
+    /// <summary>A decoder that throws has written what came before: nothing of it stays.</summary>
+    [Fact]
+    public void ADecodersFailure_LeavesNoText()
+    {
+        var pump = new RedactingPump(new UTF8Encoding(false, throwOnInvalidBytes: true), [new("hunter2", "[pw]")]);
+        byte[] bytes = [.. "hunter2 and more"u8, 0xFF, 0xFE];
+        bytes.CopyTo(pump.ReadBuffer, 0);
+        Assert.Throws<DecoderFallbackException>(() => pump.Process(bytes.Length));
+        Assert.Equal(-1, pump.ReadBuffer.AsSpan().IndexOfAnyExcept((byte)0));
+        Assert.Equal(-1, pump.Chars.IndexOfAnyExcept('\0'));
+    }
+
+    /// <summary>A stream given up half-way, as when a runner stops waiting for the child's descendants.</summary>
+    [Fact]
+    public void Discard_LeavesNoText()
+    {
+        var pump = new RedactingPump(Encoding.UTF8, [new("hunter2-and-more", "[pw]")]);
+        pump.Process(Encoding.UTF8.GetBytes("text hunter2-and", pump.ReadBuffer));
+        Assert.True(pump.HasHeld);
+        pump.Discard();
+        Assert.False(pump.HasHeld);
+        Assert.True(pump.Release().IsEmpty);
+        Assert.All(pump.Buffers, b => Assert.Equal(-1, b.Everything.IndexOfAnyExcept('\0')));
+        Assert.Equal(-1, pump.Chars.IndexOfAnyExcept('\0'));
+    }
+
+    private sealed class HoldsAll : IStreamMatcher
+    {
+        public int MaxMatchLength => 1;
+        public void FindMatches(ReadOnlySpan<char> window, ICollection<StreamMatch> matches) { }
+        public int PendingFrom(ReadOnlySpan<char> window) => 0;
+    }
+
+    /// <summary>The one case that goes on allocating: text held back without end. The buffer doubles, so it stays in proportion to the text.</summary>
+    [Fact]
+    public void AMatcherThatHoldsEverything_AllocatesInProportion()
+    {
+        var redactor = new StreamRedactor([], [new HoldsAll()]);
+        var output = new ZeroedBuffer<char>();
+        var chunk = new string('q', 4096);
+        redactor.ProcessChunk(chunk, output);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var k = 0; k < 200; k++)
+            redactor.ProcessChunk(chunk, output);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 1, 4L * 201 * chunk.Length * sizeof(char));
+        Assert.Equal(0, output.Length);
     }
 
     [Fact]

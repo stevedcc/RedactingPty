@@ -22,6 +22,9 @@ internal sealed class RedactionRelay(StreamRedactor redactor)
     /// <summary>Whether the redactor holds text back (never after a failure: nothing will be released).</summary>
     public bool HasHeld => _failure is null && redactor.HasHeld;
 
+    /// <summary>The redactor's buffers, for the tests.</summary>
+    internal IEnumerable<ZeroedBuffer<char>> Buffers => redactor.Buffers;
+
     /// <summary>Makes room for a chunk of <paramref name="chunk"/> characters.</summary>
     public void Reserve(int chunk) => redactor.Reserve(chunk);
 

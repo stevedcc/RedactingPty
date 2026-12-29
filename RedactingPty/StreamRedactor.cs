@@ -14,8 +14,8 @@ namespace RedactingPty;
 ///       emit(r.ProcessChunk(chunk));
 ///   emit(r.Flush());
 /// </code>
-/// The methods that take an <see cref="IBufferWriter{T}"/> give the same output without allocating (once
-/// the buffers have grown to the stream's needs). The redactor keeps unredacted text in its own buffers
+/// The methods that take an <see cref="IBufferWriter{T}"/> give the same output without allocating, once the
+/// buffers have grown to the longest text held back (with a matcher that holds everything they grow on). The redactor keeps unredacted text in its own buffers
 /// only, and zeroes each part as soon as it has left them.
 /// </summary>
 public sealed partial class StreamRedactor
@@ -64,7 +64,8 @@ public sealed partial class StreamRedactor
 
     /// <summary>
     /// As <see cref="ProcessChunk(string)"/>, writing the redacted prefix to <paramref name="output"/>.
-    /// Nothing is written when a matcher throws: the chunk is dropped and the tail stays as it was.
+    /// Nothing is written when a matcher throws: the chunk is dropped and the tail stays as it was. The same goes for the
+    /// chunk and the tail when <paramref name="output"/> throws, which may then have taken a part of the text.
     /// </summary>
     public void ProcessChunk(ReadOnlySpan<char> chunk, IBufferWriter<char> output)
     {
@@ -94,7 +95,7 @@ public sealed partial class StreamRedactor
     /// <summary>As <see cref="Flush()"/>, writing to <paramref name="output"/>.</summary>
     public void Flush(IBufferWriter<char> output) => Release(output);
 
-    /// <summary>Makes room for a chunk of <paramref name="chunk"/> characters, so the first ones don't grow the window.</summary>
+    /// <summary>Makes room for a chunk of <paramref name="chunk"/> characters after the tail the replacements need (a matcher may hold more).</summary>
     internal void Reserve(int chunk) => _window.Reserve(checked(chunk + _overlap));
 
     /// <summary>Drops and zeroes everything held; nothing of it is emitted.</summary>

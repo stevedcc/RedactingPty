@@ -6,8 +6,8 @@ namespace RedactingPty;
 /// <summary>
 /// One stream's way through a runner: bytes read from the child, decoded, redacted (failing closed, see
 /// <see cref="RedactionRelay"/>) and encoded again. Everything it needs is allocated when it is built and
-/// reused, so a chunk allocates nothing once the buffers have grown to the stream's needs; the child's
-/// unredacted bytes and text are zeroed as soon as they were used. For one thread at a time.
+/// reused, so a chunk allocates nothing once the buffers have grown to the longest text held back (a matcher
+/// that holds everything makes them grow with the output); the child's unredacted bytes and text are zeroed as soon as they were used. For one thread at a time.
 /// </summary>
 internal sealed class RedactingPump
 {
@@ -36,6 +36,9 @@ internal sealed class RedactingPump
     /// <summary>The buffer the bytes are decoded to (the tests' view: zero between calls).</summary>
     internal ReadOnlySpan<char> Chars => _chars;
 
+    /// <summary>The redactor's buffers (the tests' view: zero after a failure).</summary>
+    internal IEnumerable<ZeroedBuffer<char>> Buffers => _relay.Buffers;
+
     public bool HasHeld => _relay.HasHeld;
 
     public ExceptionDispatchInfo? Failure => _relay.Failure;
@@ -47,7 +50,7 @@ internal sealed class RedactingPump
     public ReadOnlySpan<byte> Process(int count)
     {
         _redacted.Clear();
-        var chars = 0;
+        var chars = _chars.Length; // when decoding fails, any of them may be written
         try
         {
             chars = _decoder.GetChars(_read, 0, count, _chars, 0);
@@ -69,7 +72,8 @@ internal sealed class RedactingPump
         return Encoded();
     }
 
-    /// <summary>Drops and zeroes everything held, without emitting it. Call it when the stream is done, whatever the end was.</summary>
+    /// <summary>Drops and zeroes everything held, without emitting it. Call it when the stream is done, whatever the end was. (The
+    /// bytes of one incomplete character may stay in the decoder, which has no way to zero them.)</summary>
     public void Discard()
     {
         _relay.Discard();

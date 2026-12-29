@@ -7,7 +7,8 @@ namespace RedactingPty;
 /// <summary>
 /// A reusable, growable buffer whose used part is zeroed whenever text leaves it (<see cref="Clear"/>,
 /// <see cref="RemoveStart"/>, <see cref="Truncate"/>) and before a larger array replaces it: what it held
-/// is never left behind for the garbage collector. Not thread-safe.
+/// is never left behind for the garbage collector. What is written to <see cref="GetSpan"/> or <see cref="GetMemory"/>
+/// counts as used only after <see cref="Advance"/>: write no more than you advance by. Not thread-safe.
 /// </summary>
 internal sealed class ZeroedBuffer<T> : IBufferWriter<T> where T : unmanaged
 {
@@ -37,7 +38,7 @@ internal sealed class ZeroedBuffer<T> : IBufferWriter<T> where T : unmanaged
         var doubled = (int)Math.Min(2L * _items.Length, Array.MaxLength);
         var larger = new T[Math.Max(needed, Math.Max(doubled, MinimumCapacity))];
         Written.CopyTo(larger);
-        Zero(_items.AsSpan(0, Length));
+        Zero(_items);
         _items = larger;
     }
 
