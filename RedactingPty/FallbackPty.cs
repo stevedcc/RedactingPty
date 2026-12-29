@@ -118,29 +118,28 @@ internal sealed class FallbackPty : IPtyRunner
         IReadOnlyList<StreamReplacement> replacements,
         Encoding encoding, Lock? writeLock)
     {
-        var readBuf  = new byte[4096];
-        var decoder  = encoding.GetDecoder();
-        var charBuf  = new char[encoding.GetMaxCharCount(readBuf.Length)];
-        var redactor = new RedactionRelay(StreamRedactor.ForRunner(replacements));
-        int n;
-        while ((n = source.Read(readBuf, 0, readBuf.Length)) > 0)
+        var pump = new RedactingPump(encoding, replacements);
+        try
         {
-            var charCount = decoder.GetChars(readBuf, 0, n, charBuf, 0);
-            var outBytes  = encoding.GetBytes(redactor.ProcessChunk(new string(charBuf, 0, charCount)));
-            if (writeLock is not null)
-                lock (writeLock) dest.Write(outBytes);
-            else
-                dest.Write(outBytes);
+            int n;
+            while ((n = source.Read(pump.ReadBuffer, 0, pump.ReadBuffer.Length)) > 0)
+                Write(pump.Process(n));
+            Write(pump.Release());
+            return pump.Failure;
         }
-        var tail = redactor.Flush();
-        if (tail.Length > 0)
+        finally
         {
-            var tailBytes = encoding.GetBytes(tail);
-            if (writeLock is not null)
-                lock (writeLock) dest.Write(tailBytes);
-            else
-                dest.Write(tailBytes);
+            pump.Discard();
         }
-        return redactor.Failure;
+
+        void Write(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.IsEmpty)
+                return;
+            if (writeLock is not null)
+                lock (writeLock) dest.Write(bytes);
+            else
+                dest.Write(bytes);
+        }
     }
 }

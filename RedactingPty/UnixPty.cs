@@ -259,11 +259,8 @@ internal abstract partial class UnixPty : IPtyRunner
 
         int pid;
         int masterFd;
-        StreamRedactor redactor;
-        byte[] readBuf;
+        RedactingPump pump;
         Encoding encoding;
-        Decoder decoder;
-        char[] charBuf;
         Stream stdout;
         try
         {
@@ -292,12 +289,11 @@ internal abstract partial class UnixPty : IPtyRunner
             // sits in the PTY kernel buffer. Preparing everything here collapses that
             // window to just the unavoidable work: freeing pre-allocated native strings
             // and scheduling the read Task.
-            readBuf  = new byte[4096];
             encoding = Console.OutputEncoding;
-            decoder  = encoding.GetDecoder();
-            charBuf  = new char[encoding.GetMaxCharCount(readBuf.Length)];
             stdout   = Console.OpenStandardOutput();
-            redactor = StreamRedactor.ForRunner(replacements);
+            // Fails closed: if the redactor throws, the rest of the output is read and discarded, a
+            // marker is written instead, and the exception is rethrown after the child has exited.
+            pump     = new RedactingPump(encoding, replacements);
 
             unsafe
             {
@@ -363,10 +359,6 @@ internal abstract partial class UnixPty : IPtyRunner
         // is observed, avoiding any cross-thread fd-close (which is UB on POSIX).
         var cancelDrain = false;
 
-        // Fails closed: if the redactor throws, the rest of the output is read and discarded, a marker
-        // is written instead, and the exception is rethrown after the child has exited.
-        var relay = new RedactionRelay(redactor);
-
         // Releasing held output at a prompt: built here, in the parent after the fork, from the master.
         var options = (replacements as MatcherCarrier)?.Options;
         var releaser = HoldReleaser.Create(options?.ReleaseWhenAwaitingInput == true, TimeProvider.System,
@@ -384,68 +376,71 @@ internal abstract partial class UnixPty : IPtyRunner
         // that straddle a read-buffer boundary are still caught.
         var readTask = Task.Run(() =>
         {
-            while (!Volatile.Read(ref cancelDrain))
+            try
             {
-                // Poll with a 200 ms timeout so we re-check cancelDrain regularly even
-                // when the child is idle. This avoids blocking indefinitely in read().
-                // While output is held back, the releaser shortens the timeout to its next check.
-                var pfd = new PollFd { fd = masterFd, events = POLLIN };
-                int pr = poll(ref pfd, 1, releaser.PollTimeoutMilliseconds(relay.HasHeld));
-                if (pr == 0)                     // timeout — release at a prompt, then check cancelDrain
+                while (!Volatile.Read(ref cancelDrain))
                 {
-                    if (releaser.ShouldRelease(relay.HasHeld))
+                    // Poll with a 200 ms timeout so we re-check cancelDrain regularly even
+                    // when the child is idle. This avoids blocking indefinitely in read().
+                    // While output is held back, the releaser shortens the timeout to its next check.
+                    var pfd = new PollFd { fd = masterFd, events = POLLIN };
+                    int pr = poll(ref pfd, 1, releaser.PollTimeoutMilliseconds(pump.HasHeld));
+                    if (pr == 0)                     // timeout — release at a prompt, then check cancelDrain
                     {
-                        var released = encoding.GetBytes(relay.Release());
-                        stdout.Write(released, 0, released.Length);
-                        stdout.Flush();
+                        if (releaser.ShouldRelease(pump.HasHeld))
+                        {
+                            stdout.Write(pump.Release());
+                            stdout.Flush();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if (pr < 0)
-                {
-                    if (Marshal.GetLastPInvokeError() == EINTR) continue;
-                    break;
-                }
-                // Only call read() when the fd actually has data. POLLERR/POLLNVAL signal
-                // a broken or invalid fd; POLLHUP without POLLIN means the slave was closed
-                // with no buffered data. Break in all cases rather than risk a blocking read().
-                if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) break;
-                if ((pfd.revents & POLLIN) == 0) break;
-                int n = (int)read(masterFd, readBuf, (nint)readBuf.Length);
-                if (n == 0) break; // EOF
-                if (n < 0)
-                {
-                    var errno = Marshal.GetLastPInvokeError();
-                    if (errno == EINTR || errno == EAGAIN) continue; // retry
-                    break; // EIO or other error (slave side closed after child exit)
-                }
-                releaser.OnOutput();
-                var charCount = decoder.GetChars(readBuf, 0, n, charBuf, 0);
-                var redacted  = relay.ProcessChunk(new string(charBuf, 0, charCount));
-                var outBytes  = encoding.GetBytes(redacted);
-                stdout.Write(outBytes, 0, outBytes.Length);
-                // Flush after every chunk so output appears immediately in the terminal.
-                // PTY is used for interactive commands (kubectl, helm, ssh) where real-time
-                // streaming matters more than raw throughput.
-                stdout.Flush();
-            }
-            // If cancelled (30s drain timeout), suppress the redactor tail: the sliding-window
-            // buffer may contain a partial, unredacted secret fragment from a truncated stream.
-            // Emitting it risks leaking secret material, so we discard it and signal truncation.
-            if (Volatile.Read(ref cancelDrain))
-            {
-                var marker = encoding.GetBytes("[output truncated]" + Environment.NewLine);
-                stdout.Write(marker, 0, marker.Length);
-                stdout.Flush();
-            }
-            else
-            {
-                var tail = relay.Flush();
-                if (tail.Length > 0)
-                {
-                    stdout.Write(encoding.GetBytes(tail));
+                    if (pr < 0)
+                    {
+                        if (Marshal.GetLastPInvokeError() == EINTR) continue;
+                        break;
+                    }
+                    // Only call read() when the fd actually has data. POLLERR/POLLNVAL signal
+                    // a broken or invalid fd; POLLHUP without POLLIN means the slave was closed
+                    // with no buffered data. Break in all cases rather than risk a blocking read().
+                    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) break;
+                    if ((pfd.revents & POLLIN) == 0) break;
+                    int n = (int)read(masterFd, pump.ReadBuffer, (nint)pump.ReadBuffer.Length);
+                    if (n == 0) break; // EOF
+                    if (n < 0)
+                    {
+                        var errno = Marshal.GetLastPInvokeError();
+                        if (errno == EINTR || errno == EAGAIN) continue; // retry
+                        break; // EIO or other error (slave side closed after child exit)
+                    }
+                    releaser.OnOutput();
+                    stdout.Write(pump.Process(n));
+                    // Flush after every chunk so output appears immediately in the terminal.
+                    // PTY is used for interactive commands (kubectl, helm, ssh) where real-time
+                    // streaming matters more than raw throughput.
                     stdout.Flush();
                 }
+                // If cancelled (30s drain timeout), suppress the redactor tail: the sliding-window
+                // buffer may contain a partial, unredacted secret fragment from a truncated stream.
+                // Emitting it risks leaking secret material, so we discard it and signal truncation.
+                if (Volatile.Read(ref cancelDrain))
+                {
+                    var marker = encoding.GetBytes("[output truncated]" + Environment.NewLine);
+                    stdout.Write(marker, 0, marker.Length);
+                    stdout.Flush();
+                }
+                else
+                {
+                    var tail = pump.Release();
+                    if (!tail.IsEmpty)
+                    {
+                        stdout.Write(tail);
+                        stdout.Flush();
+                    }
+                }
+            }
+            finally
+            {
+                pump.Discard();
             }
         });
 
@@ -542,7 +537,7 @@ internal abstract partial class UnixPty : IPtyRunner
             Volatile.Write(ref cancelDrain, true);
         try { readTask.Wait(); } // if cancelled, exits within ≤ 200 ms; else already done
         finally { close(masterFd); }
-        relay.ThrowIfFailed();
+        pump.ThrowIfFailed();
 
         // Decode waitpid status: WIFEXITED vs WIFSIGNALED
         return (status & 0x7f) == 0

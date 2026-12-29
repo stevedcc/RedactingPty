@@ -213,6 +213,13 @@ any position, is seen in full. Additional care:
 - Replacements are applied longest-Find-first (the constructor re-sorts defensively)
   so a shorter find-string sharing a prefix never clobbers a longer one.
 
+Since 1.4 `ProcessChunk`, `Flush` and `Release` also take an `IBufferWriter<char>`, with the same
+output as the string methods. They allocate nothing per chunk once their buffers have grown to the
+longest text held back (they keep growing while a matcher holds everything), and the runners use them. The redactor and the runners keep the child's unredacted
+output in their own buffers only, and zero each part as soon as it has left them, a failure included.
+(The string methods can't do that for the strings you pass in, and a matcher is responsible for any
+copy it makes.)
+
 ### Fork safety (`UnixPty`)
 
 The forked child must run no code generated after `fork()`. With W^X on (the .NET
